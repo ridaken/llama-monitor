@@ -1,0 +1,223 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2335,9 +2335,204 @@
+     return cuda_ctx->name.c_str();
+ }
+ 
++
++// --- Multi-GPU pipeline clock keepalive (GGML_CUDA_KEEPALIVE) ---
++// Keeps participating GPUs in high P-states during inter-split pipeline bubbles
++// without contending with inference kernels or drawing power when idle.
++
++struct ggml_cuda_keepalive_cfg {
++    bool     enabled    = false;
++    int      blocks     = 1;
++    int      threads    = 32;
++    int      timeout_ms = 40;
++    uint32_t sleep_ns   = 5000;
++    uint32_t dev_mask   = 0x3u; // default: GPU 0 and GPU 1
++    int      mode       = 0;    // 0 = FMA only, 1 = FMA + light VRAM stride
++};
++
++static const ggml_cuda_keepalive_cfg & ggml_cuda_keepalive_get_cfg() {
++    static const ggml_cuda_keepalive_cfg cfg = []() {
++        ggml_cuda_keepalive_cfg c;
++        const char * env = getenv("GGML_CUDA_KEEPALIVE");
++        if (!env || env[0] == '\0' || strcmp(env, "0") == 0 || strcmp(env, "off") == 0) {
++            return c;
++        }
++        c.enabled = true;
++        if (strcmp(env, "1") == 0 || strcmp(env, "on") == 0) {
++            return c;
++        }
++        std::string s(env);
++        size_t pos = 0;
++        while (pos < s.size()) {
++            size_t end = s.find(',', pos);
++            if (end == std::string::npos) end = s.size();
++            std::string tok = s.substr(pos, end - pos);
++            size_t eq = tok.find('=');
++            if (eq != std::string::npos) {
++                std::string k = tok.substr(0, eq);
++                std::string v = tok.substr(eq + 1);
++                if (k == "blocks")       c.blocks     = std::max(1, std::min(128, atoi(v.c_str())));
++                else if (k == "threads") c.threads    = std::max(32, std::min(512, atoi(v.c_str())));
++                else if (k == "ms")      c.timeout_ms = std::max(5, std::min(500, atoi(v.c_str())));
++                else if (k == "sleep")   c.sleep_ns   = (uint32_t) std::max(0, atoi(v.c_str()));
++                else if (k == "mask")    c.dev_mask   = (uint32_t) strtoul(v.c_str(), nullptr, 0);
++                else if (k == "mode")    c.mode       = atoi(v.c_str());
++            }
++            pos = end + 1;
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++__global__ static void ggml_cuda_set_flag_kernel(int * flag, int val) {
++    *flag = val;
++    __threadfence();
++}
++
++__global__ static void ggml_cuda_keepalive_kernel(
++        const volatile int * __restrict__ busy_flag,
++        const volatile int * __restrict__ host_stop,
++        float * __restrict__ scratch,
++        uint64_t max_cycles,
++        uint32_t sleep_ns,
++        int mode) {
++    const uint64_t t0 = clock64();
++    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
++    uint32_t idx = tid & 1048575u;
++    float a = 1.0001f;
++    float b = 0.9999f;
++    float acc = 1.0f + (float)(tid & 255u) * 1e-4f;
++
++    for (uint32_t iter = 0; ; ++iter) {
++        if ((iter & 7u) == 0u) {
++            if (*busy_flag != 0) {
++                break;
++            }
++            if ((uint64_t)(clock64() - t0) >= max_cycles) {
++                break;
++            }
++            if ((iter & 63u) == 0u && *host_stop != 0) {
++                break;
++            }
++        }
++        #pragma unroll
++        for (int k = 0; k < 16; ++k) {
++            acc = fmaf(acc, a, b);
++            acc = fmaf(acc, b, a);
++        }
++        if (mode == 1 && (iter & 3u) == 0u) {
++            acc += scratch[idx] * 1e-7f;
++            scratch[idx] = acc;
++            idx = (idx + 65537u) & 1048575u;
++        }
++        if (sleep_ns > 0) {
++            __nanosleep(sleep_ns);
++        }
++    }
++    scratch[tid & 1048575u] = acc;
++}
++
++struct ggml_cuda_keepalive_dev {
++    bool         inited        = false;
++    cudaStream_t ka_stream     = nullptr;
++    cudaEvent_t  ev[4]         = {};
++    int          ev_idx        = 0;
++    int *        busy_flag     = nullptr;
++    int *        host_stop     = nullptr;
++    int *        host_stop_dev = nullptr;
++    float *      scratch       = nullptr;
++    uint64_t     cycles_per_ms = 2000000ULL;
++};
++
++static ggml_cuda_keepalive_dev g_ka_devs[GGML_CUDA_MAX_DEVICES];
++static std::mutex g_ka_mutex;
++
++static ggml_cuda_keepalive_dev * ggml_cuda_keepalive_get_dev(int device) {
++    const auto & cfg = ggml_cuda_keepalive_get_cfg();
++    if (!cfg.enabled || ggml_cuda_info().device_count <= 1) {
++        return nullptr;
++    }
++    const int phys = ggml_cuda_get_physical_device(device);
++    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES || ((cfg.dev_mask >> phys) & 1u) == 0u) {
++        return nullptr;
++    }
++    ggml_cuda_keepalive_dev & st = g_ka_devs[phys];
++    if (!st.inited) {
++        std::lock_guard<std::mutex> lock(g_ka_mutex);
++        if (!st.inited) {
++            ggml_cuda_set_device(device);
++            int low_prio = 0, high_prio = 0;
++            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
++            CUDA_CHECK(cudaStreamCreateWithPriority(&st.ka_stream, cudaStreamNonBlocking, low_prio));
++            for (int i = 0; i < 4; ++i) {
++                CUDA_CHECK(cudaEventCreateWithFlags(&st.ev[i], cudaEventDisableTiming));
++            }
++            CUDA_CHECK(cudaMalloc(&st.busy_flag, sizeof(int)));
++            CUDA_CHECK(cudaMemset(st.busy_flag, 0, sizeof(int)));
++            CUDA_CHECK(cudaMalloc(&st.scratch, 4 * 1024 * 1024));
++            CUDA_CHECK(cudaMemset(st.scratch, 0, 4 * 1024 * 1024));
++            CUDA_CHECK(cudaHostAlloc(&st.host_stop, sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
++            *st.host_stop = 0;
++            CUDA_CHECK(cudaHostGetDevicePointer(&st.host_stop_dev, st.host_stop, 0));
++            int clock_khz = 0;
++            if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, phys) == cudaSuccess && clock_khz > 0) {
++                st.cycles_per_ms = (uint64_t) clock_khz;
++            }
++            st.inited = true;
++            GGML_LOG_INFO("%s: enabled pipeline keepalive on GPU %d (blocks=%d threads=%d ms=%d sleep_ns=%u mode=%d)\n",
++                    __func__, phys, cfg.blocks, cfg.threads, cfg.timeout_ms, cfg.sleep_ns, cfg.mode);
++        }
++    }
++    return &st;
++}
++
++static void ggml_cuda_keepalive_before_graph(ggml_backend_cuda_context * cuda_ctx) {
++    ggml_cuda_keepalive_dev * st = ggml_cuda_keepalive_get_dev(cuda_ctx->device);
++    if (!st) return;
++    *st->host_stop = 0;
++    ggml_cuda_set_flag_kernel<<<1, 1, 0, cuda_ctx->stream()>>>(st->busy_flag, 1);
++}
++
++static void ggml_cuda_keepalive_after_graph(ggml_backend_cuda_context * cuda_ctx) {
++    ggml_cuda_keepalive_dev * st = ggml_cuda_keepalive_get_dev(cuda_ctx->device);
++    if (!st) return;
++    const auto & cfg = ggml_cuda_keepalive_get_cfg();
++    ggml_cuda_set_flag_kernel<<<1, 1, 0, cuda_ctx->stream()>>>(st->busy_flag, 0);
++    cudaEvent_t ev = st->ev[st->ev_idx];
++    st->ev_idx = (st->ev_idx + 1) & 3;
++    CUDA_CHECK(cudaEventRecord(ev, cuda_ctx->stream()));
++    if (cudaStreamQuery(st->ka_stream) == cudaSuccess) {
++        CUDA_CHECK(cudaStreamWaitEvent(st->ka_stream, ev, 0));
++        const uint64_t max_cycles = st->cycles_per_ms * (uint64_t) cfg.timeout_ms;
++        ggml_cuda_keepalive_kernel<<<cfg.blocks, cfg.threads, 0, st->ka_stream>>>(
++                st->busy_flag, st->host_stop_dev, st->scratch, max_cycles, cfg.sleep_ns, cfg.mode);
++    }
++}
++
++static void ggml_cuda_keepalive_shutdown(int device) {
++    const int phys = ggml_cuda_get_physical_device(device);
++    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES) return;
++    std::lock_guard<std::mutex> lock(g_ka_mutex);
++    ggml_cuda_keepalive_dev & st = g_ka_devs[phys];
++    if (!st.inited) return;
++    ggml_cuda_set_device(device);
++    *st.host_stop = 1;
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    cudaStreamSynchronize(st.ka_stream);
++    for (int i = 0; i < 4; ++i) cudaEventDestroy(st.ev[i]);
++    cudaStreamDestroy(st.ka_stream);
++    cudaFree(st.busy_flag);
++    cudaFree(st.scratch);
++    cudaFreeHost(st.host_stop);
++    st = ggml_cuda_keepalive_dev{};
++}
++// --- End pipeline keepalive ---
++
+ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
++    ggml_cuda_keepalive_shutdown(cuda_ctx->device);
+     delete cuda_ctx;
+     delete backend;
+ }
+@@ -2911,6 +3106,7 @@
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    ggml_cuda_keepalive_before_graph(cuda_ctx);
+ 
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+@@ -2968,6 +3164,7 @@
+     }
+ 
+     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    ggml_cuda_keepalive_after_graph(cuda_ctx);
+ 
+     // [TAG_CONVERT_SCRATCH]
+     cuda_ctx->convert_scratch_clear();
