@@ -39,6 +39,7 @@ Designed to run on the **same machine** as llama-server and the GPUs.
 - [Windows startup](#automatic-windows-startup-native-installation)
 - [Data sources](#how-it-gets-the-data) and [adaptive polling](#polling-log-driven-when-idle-no-console-spam)
 - [CLI quick start](#command-line-verification), [full CLI reference](docs/cli.md), and [HTTP API reference](docs/api.md)
+- [Qwen4 results and recommended settings for three NVIDIA GPUs](docs/qwen4-performance.md)
 - [Startup troubleshooting](#model-startup-troubleshooting)
 - [Development and tests](#development)
 
