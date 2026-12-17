@@ -47,6 +47,20 @@ short, uncached answers with automatic fitting, also try removing both
 `--spec-` flags. That combination won the first short-output sweep.
 Depth 1 also merits consideration for fresh 1,024-token replies on 14/9/17.
 
+### Where the 75 tokens/s result came from
+
+**MTP depth 2 with the draft experts on CUDA2** reached 75.68 tokens/s
+on 14/9/17 and 75.31 tokens/s on 13/9/18 in order 102. Both are medians
+for a 32K prompt and **256 generated tokens**. With MTP off and automatic
+fitting, the median was 58.18 tokens/s for the same workload. MTP off
+still finished sooner because it processed the prompt faster.
+
+The roughly 42 tokens/s result covers **4,096 generated tokens** after
+an 8K prompt. On the recommended split with depth 2, the fresh runs in
+section 6 reached 70.6 tokens/s at 256 output tokens and 41.2 at 4,096.
+Those runs show how response length affects the measured rate. They
+cannot establish which MTP setting is fastest on that split.
+
 ## How to read the measurements
 
 This host used a Ryzen 9 9900X with 32 GB DDR5-4800, Docker Desktop on
@@ -219,13 +233,22 @@ The original saved automatic profile remains unchanged.
 
 ## Next experiment
 
+**Compare MTP off, depth 1 and depth 2 on 13/9/18 in order 102.**
+The manual depth sweep in section 5 used 14/9/17. Only depth 2 has been
+tested across the full output range on the recommended split, so the
+depth recommendation remains provisional. Verify actual layer placement
+after each launch. Use the same 8K prompt and paired seeds at 256, 512,
+1,024, 2,048 and 4,096 generated tokens. Alternate fresh and cached
+requests and compare first-token latency, decode rate and total time.
+
+## Follow-up clock test
+
 With Windows administrator consent, compare stock behavior against a
 temporary in-range 3060 Ti memory clock floor without background work.
 Alternate conditions across at least three paired seeds, prioritize
 4,096-token responses and record actual clocks, total time and energy
 per token. Verify clock restoration. Test additional cards only if the
-first comparison shows a repeatable benefit. Without elevated access,
-compare depths 1 and 2 on the recommended split with the same long prompts.
+first comparison shows a repeatable benefit.
 
 ## Maintaining this record
 
