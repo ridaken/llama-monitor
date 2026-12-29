@@ -6,6 +6,7 @@ services:
         LLAMA_CPP_IMAGE: ${LLAMA_CPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      GGML_CUDA_KEEPALIVE: ${GGML_CUDA_KEEPALIVE:-0}
     deploy:
       resources:
         reservations:

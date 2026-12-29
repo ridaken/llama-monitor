@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+# Builds a local llama.cpp CUDA server image with only /app/libggml-cuda.so
+# replaced by a build carrying docs/patches/ggml-cuda-pipeline-keepalive.patch.
+#
+# Example:
+#   docker build -f docs/patches/Dockerfile.cuda-keepalive \
+#     --build-arg BASE_LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda13-v1.2.0 \
+#     --build-arg CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.0-devel-ubuntu24.04 \
+#     --build-arg LLAMA_CPP_REV=7b923e60af99239b876f33c192b736623ab573cf \
+#     --build-arg CUDA_ARCHS="86;89;120" \
+#     -t llama-cpp-local:server-cuda13-v1.2.0-ka \
+#     docs/patches
+
+ARG BASE_LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda13-v1.2.0
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.0-devel-ubuntu24.04
+
+FROM ${CUDA_DEVEL_IMAGE} AS builder
+
+ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
+ARG LLAMA_CPP_REV=7b923e60af99239b876f33c192b736623ab573cf
+ARG CUDA_ARCHS="86;89;120"
+ARG GGML_CUDA_NCCL=OFF
+ARG BUILD_JOBS=12
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git init \
+    && git remote add origin "${LLAMA_CPP_REPO}" \
+    && git fetch --depth 1 origin "${LLAMA_CPP_REV}" \
+    && git checkout --detach FETCH_HEAD
+
+COPY ggml-cuda-pipeline-keepalive.patch /tmp/keepalive.patch
+RUN git apply --check /tmp/keepalive.patch \
+    && git apply /tmp/keepalive.patch
+
+RUN cmake -B build -G Ninja \
+        -DGGML_CUDA=ON \
+        -DGGML_BACKEND_DL=ON \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CUDA_NCCL="${GGML_CUDA_NCCL}" \
+        -DLLAMA_BUILD_SERVER=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+        -DLLAMA_BUILD_TOOLS=OFF \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --target ggml-cuda -j "${BUILD_JOBS}" \
+    && test -f /src/build/bin/libggml-cuda.so
+
+FROM ${BASE_LLAMA_IMAGE}
+
+ARG LLAMA_CPP_REV=7b923e60af99239b876f33c192b736623ab573cf
+ARG CUDA_ARCHS="86;89;120"
+
+COPY --from=builder /src/build/bin/libggml-cuda.so /app/libggml-cuda.so
+
+LABEL org.llama-monitor.keepalive-patch="true" \
+      org.llama-monitor.keepalive-rev="${LLAMA_CPP_REV}" \
+      org.llama-monitor.cuda-archs="${CUDA_ARCHS}"
