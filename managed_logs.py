@@ -26,7 +26,7 @@ METADATA_LIMIT = 512 * 1024
 READ_LIMIT = 256 * 1024
 LEGACY_WINDOW = 1024 * 1024
 _ID = re.compile(r"[a-f0-9]{32}\Z")
-_IMPORTANT = re.compile(r"processing task|stop processing|print_timing|draft acceptance|mean acceptance|"
+_IMPORTANT = re.compile(r"processing task|stop processing|print_timing|send_error|draft acceptance|mean acceptance|"
                         r"cancel(?:led|ing)? task|request.*(?:failed|completed)", re.I)
 _FAILURE = re.compile(r"\b(?:error|fatal|warning|warn|failed|failure|exception|assert(?:ion)?|"
                       r"SIG[A-Z]+|segmentation fault|out of memory|traceback)\b", re.I)
@@ -39,6 +39,10 @@ _METADATA = re.compile(r"assigned to device|loaded meta data|n_layer(?:_all)?\s*
                        r"buffer size\s*=|fitting params|device_info:|MiB free|"
                        r"\bbuild\s*[:=]|draft-?mtp|speculative impl|\[spec\]|split[_ -]mode", re.I)
 _PAYLOAD = re.compile(r"^(?:.*?\b(?:prompt|response|completion|generated text|token piece)\s*[:=])", re.I)
+# Match field labels, leaving diagnostics such as "error processing prompt:" intact.
+_PAYLOAD_FIELD = re.compile(
+    r"(?:^|[|:])\s*(?:launching slot|streamed chunk|prompt|response|completion|generated text)\s*[:=]"
+    r"|(?:^|[|:,])\s*(?:next token|token piece|sampled token|sampling token)\s*[:=]", re.I)
 _READY = re.compile(r"server is listening|model loaded|all slots are idle", re.I)
 _PROGRESS = re.compile(r"n_gen\s*=|graphs reused\s*=|n_past\s*=|prompt processing progress|"
                        r"sampled token|sampling token|token piece", re.I)
@@ -215,6 +219,11 @@ def console(run_id: str, cursor: str = "", offset: int = 0, *, follow_latest: bo
             "run": {k: record.get(k) for k in ("state", "stop_reason", "exit_code", "startup_truncated")}}
 
 
+def is_payload_dump(msg: str) -> bool:
+    """Verbose request and token dumps may themselves contain diagnostic text."""
+    return bool(_PAYLOAD_FIELD.search(msg))
+
+
 class Filter:
     def __init__(self):
         self.startup = True
@@ -239,8 +248,12 @@ class Filter:
             msg = raw
             level = "debug" if re.match(r"^(?:[\d:.]+\s+)?D\s", msg) else "info"
             obj = {"type": "log", "level": level, "msg": msg}
-        # Never copy obvious payload dumps, even while capturing startup.
-        if _PAYLOAD.search(msg) and not _IMPORTANT.search(msg) and not _FAILURE.search(msg):
+        # Payload contents must not promote a debug line to a diagnostic.
+        if is_payload_dump(msg):
+            self.continuation = False
+            return None, ""
+        if (level not in ("error", "fatal") and _PAYLOAD.search(msg)
+                and not _IMPORTANT.search(msg) and not _FAILURE.search(msg)):
             self.continuation = False
             return None, msg
         notable = level in ("warn", "warning", "error", "fatal") or bool(_FAILURE.search(msg))

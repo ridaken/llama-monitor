@@ -369,7 +369,13 @@ class LogFollower:
 
     _SLOT = re.compile(r"\bid\s+(\d+)\b", re.I)
     _TASK = re.compile(r"\btask\s+(\d+)\b", re.I)
-    _ERROR = re.compile(r"\berror\b", re.I)
+    # Legacy text logs lack a structured severity. Recognize diagnostic
+    # prefixes and failure messages without matching a bare word in prose.
+    _ERROR = re.compile(
+        r"(?:^|[|:])\s*(?:error|fatal)\b|\berror\s*:|\bsend_error\b|"
+        r"\b(?:CUDA|internal|inference|server|decode|returned|unexpected) error\b|"
+        r"\b(?:failed to (?:decode|evaluate|process)|(?:llama_decode|decode|inference|request) failed)\b",
+        re.I)
     MAX_READ = 4 * 1024 * 1024
     MAX_PROMPT = 1024 * 1024
 
@@ -752,7 +758,8 @@ class LogFollower:
                     if isinstance(obj, dict) and isinstance(obj.get("time"), (int, float)) \
                             and obj["time"] > 0 and self.managed and self.started_at:
                         observed = self.started_at + obj["time"] / 1_000_000
-                    for row in self._generation(msg, observed):
+                    level = obj.get("level") if isinstance(obj, dict) else None
+                    for row in self._generation(msg, observed, level):
                         rows[row["id"]] = row.copy()
                 # Rows and cursor advance in one transaction. On write failure,
                 # restore the in-memory parser and retry from the old offset.
@@ -805,7 +812,7 @@ class LogFollower:
                 observed = obj.get("observed_at", time.time())
                 if LogTailer._ACT.search(msg) or (not LogTailer._IDLE.search(msg) and not LogTailer._NOISE.search(msg)):
                     self.activity_seq += 1
-                for row in self._generation(msg, observed):
+                for row in self._generation(msg, observed, obj.get("level")):
                     rows[row["id"]] = row.copy()
             self.db.save_batch(self.path, self.file_key, position, self.run_id, list(rows.values()), self.gap)
             self.offset = position
@@ -818,7 +825,11 @@ class LogFollower:
             self.slots, self.activity_seq, self.gap = before
             raise
 
-    def _generation(self, msg: str, observed: float) -> list[dict]:
+    def _generation(self, msg: str, observed: float, level: Optional[str] = None) -> list[dict]:
+        # External and older managed logs can contain unfiltered payloads,
+        # including apparent slot IDs, errors and timing lines.
+        if managed_logs.is_payload_dump(msg):
+            return []
         match = self._SLOT.search(msg)
         if not match:
             # Without a slot, concurrent timings cannot be safely correlated.
@@ -843,12 +854,12 @@ class LogFollower:
         slot = int(match.group(1))
         task_match = self._TASK.search(msg)
         task = int(task_match.group(1)) if task_match else None
-        start = "processing task" in msg.lower()
+        failed = str(level).lower() in ("error", "fatal") or bool(self._ERROR.search(msg))
+        start = not failed and "processing task" in msg.lower()
         has_timing = any(pattern.search(msg) for pattern in (
             LogTailer._PROMPT_EVAL, LogTailer._DECODE_EVAL, LogTailer._TOTAL_EVAL,
             LogTailer._DRAFT, LogTailer._ACCLEN))
         stopped = "stop processing" in msg.lower()
-        failed = bool(self._ERROR.search(msg))
         if not (start or has_timing or stopped or failed):
             return []
         row = self.slots.get(slot)
@@ -900,10 +911,10 @@ class LogFollower:
         if m:
             row["draft_mean_len"] = float(m.group(1))
             changed = True
-        if "stop processing" in msg.lower() and row["state"] == "running":
+        if stopped and row["state"] == "running":
             row["state"] = "incomplete"
             changed = True
-        if self._ERROR.search(msg) and row["state"] != "complete":
+        if failed and row["state"] != "complete":
             row["state"] = "error"
             changed = True
         if changed:

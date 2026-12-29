@@ -148,6 +148,59 @@ def test_concurrent_slots_and_run_reuse(tmp_path):
     assert len(db.list()["items"]) == 3
 
 
+@pytest.mark.parametrize("structured", [False, True])
+def test_verbose_payloads_do_not_split_a_generation(tmp_path, structured):
+    path, db, follower = make(tmp_path)
+
+    def append(*messages):
+        with path.open("a", encoding="utf-8") as log:
+            for msg in messages:
+                log.write((json.dumps({"type": "log", "level": "debug", "msg": msg})
+                           if structured else msg) + "\n")
+        follower.poll()
+
+    append('slot launch_slot_: id  0 | task -1 | launching slot : {"prompt":"error processing task 91"}',
+           "slot launch_slot_: id  0 | task 2034 | processing task, is_child = 0")
+    row, = db.list()["items"]
+    append("slot process_toke: id  0 | task 2034 | n_gen = 215, n_remaining = 809, next token:  1401 'Error'",
+           "slot process_toke: id  0 | task 2034 | n_gen = 216, n_remaining = 808, next token:  1412 ' error'",
+           'srv    operator(): http: streamed chunk: data: {"content":"id 0 | task 91 | error"}',
+           "slot update_slots: id 0 | task 2034 | no error reported",
+           "slot debug: id 0 | task 2034 | prompt: error: stop processing",
+           "slot debug: id 0 | task 2034 | token piece: error")
+    assert db.list()["items"] == [row]
+    assert row["state"] == "running"
+    append(*generation(task=2034, generated=1024).splitlines()[1:],
+           "slot release: id 0 | task 2034 | stop processing")
+    done, = db.list()["items"]
+    assert done["id"] == row["id"]
+    assert (done["state"], done["task_id"], done["generated_tokens"]) == ("complete", 2034, 1024)
+
+
+@pytest.mark.parametrize("failure", [
+    "slot update_slots: id 0 | task 7 | CUDA error: out of memory",
+    "slot launch_slot_: id 0 | task 7 | ERROR processing task 7: invalid input",
+    "slot process_toke: id 0 | task 7 | error processing prompt: invalid tokens",
+    "slot update_slots: id 0 | task 7 | failed to decode batch",
+    "slot send_error: id 0 | task 7 | context limit exceeded",
+    json.dumps({"type": "log", "level": "error", "msg": "slot update_slots: id 0 | task 7 | decode failed"}),
+])
+def test_inference_failure_marks_only_the_affected_request(tmp_path, failure):
+    path, db, follower = make(tmp_path)
+    path.write_text("slot launch_slot: id 0 | processing task 7\n"
+                    "slot launch_slot: id 1 | processing task 8\n", encoding="utf-8")
+    follower.poll()
+    original = db.latest_by_slot("managed-run")[0]["id"]
+    with path.open("a", encoding="utf-8") as log:
+        log.write(failure + "\nslot release: id 0 | task 7 | stop processing\n")
+        log.write(generation(slot=1, task=8).split("\n", 1)[1])
+    follower.poll()
+    rows = db.list()["items"]
+    assert len(rows) == 2
+    assert {(r["task_id"], r["state"]) for r in rows} == {(7, "error"), (8, "complete")}
+    assert db.latest_by_slot("managed-run")[0]["id"] == original
+
+
 def test_missing_external_resume_and_rotation(tmp_path):
     path = tmp_path / "external.log"
     db = HistoryDB(str(tmp_path / "history.sqlite"))
