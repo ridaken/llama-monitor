@@ -738,6 +738,8 @@ files and the raw server log retain their existing lifecycles. JSONL currently
 wraps ordinary server messages, so history does not claim to include every HTTP
 request, status code, or response body.
 
+To check a suspicious outcome, see
+[Investigating a reported inference error](docs/cli.md#investigating-a-reported-inference-error).
 See the [history API](docs/api.md#history-and-prompts) and
 [CLI history filters](docs/cli.md#history-filters) for querying records, pagination,
 prompt retrieval, and clearing stored history.

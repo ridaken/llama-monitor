@@ -74,8 +74,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"data":[{"embedding":[0.1,0.2,-0.3]}]}')
             return
         emit("slot launch_slot: id 0 | processing task 1\n"
-                         "slot print_timing: id 0 | task 1 | prompt eval time = 100.00 ms / 12 tokens\n"
-                         "slot print_timing: id 0 | task 1 | eval time = 200.00 ms / 7 tokens\n"
+             "slot process_toke: id 0 | task 1 | n_gen = 1, n_remaining = 6, next token: 1401 'Error'\n"
+             "slot print_timing: id 0 | task 1 | prompt eval time = 100.00 ms / 12 tokens\n"
+             "slot print_timing: id 0 | task 1 | eval time = 200.00 ms / 7 tokens\n"
              "slot print_timing: id 0 | task 1 | total time = 300.00 ms / 19 tokens\n")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream" if body.get("stream") else "application/json")

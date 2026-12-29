@@ -250,6 +250,8 @@ def main():
             # No stats/UI request: the new run must already be filterable by model.
             eventually(lambda: any(row["run_id"] == restarted and row["state"] == "complete"
                                    for row in cli("history", "list", "--model", "smoke.gguf")["items"]))
+            rows = [row for row in cli("history", "list")["items"] if row["run_id"] == restarted]
+            assert [(row["state"], row["generated_tokens"]) for row in rows] == [("complete", 7)]
             exec_python("from pathlib import Path; Path('/data/smoke-stopped').unlink()")
             run("stop")
             assert run("ps", "--all", "--format", "json", capture=True)

@@ -91,6 +91,25 @@ def test_rotation_history_and_metadata_resume(isolated):
     assert follower.offset == before and len(db.latest_by_slot(capture.run_id)) == 1
 
 
+def test_capture_excludes_error_text_but_retains_server_failures(isolated):
+    capture = writer()
+    emit(capture, "server is listening")
+    emit(capture, 'slot launch_slot_: id 0 | task -1 | launching slot : {"prompt":"secret error"}')
+    emit(capture, "slot launch_slot_: id 0 | task 7 | processing task")
+    emit(capture, "slot process_toke: id 0 | task 7 | n_gen = 1, next token: 1401 'Error'")
+    emit(capture, 'srv operator(): http: streamed chunk: data: {"content":"secret error"}')
+    emit(capture, "slot update_slots: id 0 | task 7 | unable to decode", "error")
+    capture.finish(1)
+    content = logs.console(capture.run_id)["content"]
+    assert "secret" not in content and "next token" not in content
+    assert "unable to decode" in content
+    db = HistoryDB(str(isolated / "history.sqlite"))
+    follower = LogFollower(db, store.MANAGED_LOG, run_id=capture.run_id, managed=True)
+    follower.finish_segment()
+    row, = db.list()["items"]
+    assert (row["task_id"], row["state"]) == (7, "error")
+
+
 def test_budget_evicts_completed_runs_then_current_segments(isolated):
     old = writer(budget=16000, segment_size=1000)
     old.finish(0, "manual_stop")
