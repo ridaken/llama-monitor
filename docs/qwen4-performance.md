@@ -21,6 +21,9 @@ target 144K or more. All current Q6 profiles use the same Q6_K model,
 lazy Q8_0 Engram, CPU F16 projector and patched CUDA 13 v1.2.0 image
 with `GGML_CUDA_KEEPALIVE=1`. The Q5 alias is for existing clients.
 
+For faster generation on short prompts, see the
+[144K MTP profile](#18-144k-q8-with-mtp-and-display-headroom).
+
 ### 164K display profile
 
 The running and saved default is `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-164K-Q8-Display`.
@@ -1122,6 +1125,109 @@ use and kept the 192K option. The installed 164K profile passed the
 smoke, vision, structured tool call and legacy alias checks. Autostart
 remains off.
 
+## 18. 144K Q8 with MTP and display headroom
+
+29 December 2026. We revisited MTP depth 2 with 147,456 tokens,
+Q8_0 on all four cache flags, and the same Q6_K weights, lazy Q8
+Engram, CPU projector and patched CUDA 13 image as section 17.
+The loader confirmed 1,530 MiB main KV and 153 MiB draft KV, plus
+382.5 MiB and 38.25 MiB for the two indexers.
+
+### Expert placement
+
+Physical GPU order is 4070 SUPER / 3060 Ti / 5060 Ti. We used the
+section 17 fixed-length prompt and follow-up with seed 214. The GPU
+column gives minimum free MiB across both requests. The earlier Fast
+profile moved the block 10 up projection to the display card.
+
+| Physical split and routed tensors | Batch / microbatch | Prompt tok/s | Fresh decode tok/s | Cached decode tok/s | Free MiB 0/1/2 |
+|---|---|---:|---:|---:|---|
+| Prior 144K Fast | 1024/256 | 1,384 | 86.3 | 101.4 | 1,074 / 518 / 543 |
+| 11/11/18, no routed overrides | 512/128 | 1,043 | 97.2 | 113.9 | 1,301 / 370 / 595 |
+| 11/11/18, move block 21 down | 512/128 | 978 | 95.2 | 115.7 | 1,511 / 370 / 385 |
+| 11/11/18, move block 21 down | 512/192 | 1,126 | 104.5 | 115.6 | 1,497 / 354 / 367 |
+| 12/10/18, move blocks 10 and 21 experts | 512/192 | 1,113 | 114.1 | 110.9 | 1,445 / 404 / 367 |
+
+Moving the block 21 down projection to the 5060 Ti freed 210 MiB on
+the display card. With 11/11/18 and a 512/256 batch, the first smoke
+request failed with CUDA out of memory on the 3060 Ti. Three other
+11/11/18 attempts at batch 1,024 exited with signal 6 on first
+inference. These used the block 21 up projection at microbatch 192
+or the down projection at 160 and 256. Their logs did not establish
+the cause.
+
+In the last row we moved block 10 from the 3060 Ti to the 4070 SUPER
+but kept its three routed projections on the 3060 Ti. This freed
+48 MiB on the 3060 Ti. The block 21 down projection stayed on the
+5060 Ti. The model buffers measured 6,944.61 / 6,694.73 /
+13,787.22 MiB. The MTP block stayed on the 5060 Ti.
+
+```sh
+llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
+--host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
+-c 147456 -np 1 -t 12 --poll 0 --batch-size 512 --ubatch-size 192 \
+--load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
+--temp 1.0 --top-k 20 --min-p 0.0 --spec-type draft-mtp --spec-draft-n-max 2 \
+--fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 10,12,20 \
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|gate|down)_exps[.]weight=CUDA1,^blk[.]21[.]ffn_(down)_exps[.]weight=CUDA2' \
+--mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
+```
+
+### Coding results
+
+At seeds 214 and 215, the 12/10/18 layout accepted 1,361 of 1,369
+draft tokens during fixed-length fresh generation. The repetitive
+output inflates the rates. We used this layout to repeat the three
+section 15 coding tasks with seeds 313–315, the same offline grader
+and a 4,096-token limit including reasoning. Throughput divides total
+generated tokens by server decode time across all attempts. Elapsed
+time sums client timings. A pass requires all cases to succeed.
+
+| Task | Passed | Hit limit | Decode tok/s | Elapsed s |
+|---|---:|---:|---:|---:|
+| SQLite sessions | 3/3 | 0 | 100.0 | 40.0 |
+| Python TTL/LRU | 2/3 | 1 | 82.7 | 100.9 |
+| Python routing | 0/3 | 3 | 78.6 | 148.8 |
+| All coding attempts | 5/9 | 4 | 82.9 | 289.6 |
+
+On the two exercises shared with section 17 at seed 313, 144K MTP
+passed 100/100 SQL databases at 100.8 tok/s and 121/121 cache cases
+at 85.9 tok/s. Together they took 35.3 seconds at 93.4 tok/s versus
+51.4 seconds at 63.5 tok/s for 164K n-gram. The outputs differed
+in length. The 11/11/18 layout at 512/192 passed SQL at 104.2 tok/s
+but generated a cache implementation with an unbound local variable
+at 93.8 tok/s. This small sample cannot establish a quality ranking.
+
+The five completed solutions averaged 91.9 tok/s. All four misses
+exhausted the budget before returning usable answers. In a separate
+check after a second launch, we allowed 8,192 output tokens on the
+seed 313 routing prompt. It generated 8,192 tokens at
+80.5 tok/s and reached the larger cap. This retry is excluded
+from the table.
+
+### Long input and desktop use
+
+At 5,600 deployment records with the same six targets as section 17,
+the 144K profile processed 140,166 tokens in 133.47 seconds
+(1,050 tok/s), generated 1,483 tokens at 93.9 tok/s and returned
+five correct pairs. It selected an older successful build for one
+target. The 164K run obtained six of six at 160,193 tokens with
+1,883 tok/s prompt processing. The different lengths and single
+trials limit this comparison.
+
+The 144K layout left 1,445 MiB free on the 4070 SUPER in both 8K
+pairs. During the nine coding requests this dipped to 548 MiB on the
+third cache run. The other two GPUs stayed at or above 400 and
+363 MiB during coding. The long-input minima were 959 / 398 / 359
+MiB. These samples include changing desktop activity. We did not
+simulate a triple-monitor workload.
+
+We saved `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Q8-MTP` for
+generation-heavy sessions. The installed monitor passed smoke,
+vision, tool-call and legacy-alias checks. We restored 164K as the
+running default for its extra display margin, larger context and
+faster prompt processing.
+
 ## Maintaining this record
 
 After each Qwen4 test, append its date, build, workload, controlled
@@ -1134,5 +1240,5 @@ is in the ignored `test-results/qwen4-*` directories named `phase1`,
 are in `test-results/qwen4-clocks/traffic`. The screening, keepalive
 tuning, long-context, 4K-HDR `12/10/18`, and paired validation results are
 in `test-results/qwen4-opt`. The Dynamic 3.5 measurements and launcher
-details were recorded under `test-results/q6-d35`. Sections 15–17
+details were recorded under `test-results/q6-d35`. Sections 15–18
 used the ignored `test-results/paired` directory.
