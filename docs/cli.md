@@ -6,6 +6,7 @@ install llama-server, or install Windows integrations.
 
 - [Connection and global options](#connection-and-global-options)
 - [Commands](#commands)
+- [Investigating a reported inference error](#investigating-a-reported-inference-error)
 - [Configuration JSON](#configuration-json)
 - [Examples](#examples)
 - [Output and exit codes](#output-and-exit-codes)
@@ -99,6 +100,35 @@ settings. Use the dashboard or the corresponding HTTP API for those operations.
 Managed history is collected independently of dashboard/stats requests. Its model
 identity uses the launch alias, otherwise the GGUF filename. Ingestion is
 asynchronous, so a just-finished request may not appear immediately.
+
+### Investigating a reported inference error
+
+Start with the monitored history row. Use its `run_id` in the last command
+and match the same `slot_id` and `task_id` within that run. These commands
+are read-only. In Docker, prefix them with `docker compose exec -T monitor`.
+
+```sh
+python cli.py history list --state error --limit 20 --json
+python cli.py logs --runs --limit 20 --json
+python cli.py logs --run RUN_ID --tail 200 --json
+```
+
+- **Server failure.** Check the run's exit code and stop reason, then look
+  for a specific diagnostic such as a failed CUDA allocation. An abort
+  alone cannot establish the cause. A retention gap can hide earlier lines.
+- **Output limit.** A client can receive `finish_reason=length` and no
+  final answer if reasoning consumes the token budget. Check the client's
+  response and server timings before counting this as a crash.
+- **Older history rows.** Earlier versions could flag the word `Error`
+  inside a prompt, generated token or streamed chunk. Check for final
+  prompt, decode and total timings on that task. A normal slot release
+  also says `stop processing`. The parser fix applies to newly ingested
+  events and leaves existing SQLite rows unchanged.
+
+For a regression check, see `tests/test_history.py` and
+`tests/test_managed_logs.py`. The isolated `python tests/container_smoke.py`
+fixture emits a generated `Error` token and checks for one completed row.
+Keep raw diagnostic output local because older logs can include private text.
 
 ## Configuration JSON
 
