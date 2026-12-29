@@ -1,11 +1,94 @@
 # Qwen4 performance on three NVIDIA GPUs
 
-Updated 17 December 2026. This is the running record for Qwen4-35B-A3B
-UD-Q5_K_XL on the hardware below. It documents the tuned profile saved and
-running live as `Qwen-4-35B-A3B-Q5-192K-Fast` (the original automatic profile
-`Qwen-4-35B-A3B-Q5` remains saved untouched as a fallback).
+Updated 29 December 2026. This record compares Qwen4-35B-A3B UD-Q5_K_XL
+and Unsloth Dynamic 3.5 UD-Q6_K on a 4070 SUPER driving the desktop,
+a 3060 Ti and a 5060 Ti. Sections 1–13 cover the original Q5 tuning.
+[Section 14](#14-qwen4-dynamic-35-q6_k-on-the-same-three-cards) compares
+the quantizations and documents the Q6 placement tests.
+[Section 15](#15-q5_k_xl-with-the-q8-engram) compares the original Q6 profile,
+Q5 with the Q8 Engram, and Q5 with its original table.
+[Section 16](#16-redistributing-q6-experts-for-the-display) tests Q6
+expert placement, prompt batches and KV cache precision.
 
-## Current recommendation
+[Section 17](#17-q8-kv-at-144k-to-192k) supersedes earlier Q6 settings.
+Sections 14–16 record historical tests with lower cache precisions.
+
+## Q6 recommendation for a multi-display desktop
+
+The minimum KV precision on this machine is **Q8_0 for both keys and
+values, including any draft cache**. Use at least 128K context and
+target 144K or more. All current Q6 profiles use the same Q6_K model,
+lazy Q8_0 Engram, CPU F16 projector and patched CUDA 13 v1.2.0 image
+with `GGML_CUDA_KEEPALIVE=1`. The Q5 alias is for existing clients.
+
+### 144K MTP default
+
+On 29 December 2026 the operator chose
+`Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Q8-MTP` for daily coding.
+This is the saved default. Autostart remains off. Check the active
+profile and saved default separately with `python cli.py status --json`
+before a restart. The older 144K Fast and Display presets have different
+expert placements.
+
+The [matched coding tests](#18-144k-q8-with-mtp-and-display-headroom)
+favored MTP for generation. Use 164K for more display headroom or large
+fresh prompts, and 192K for longer sessions. The Q8 Engram works with
+both MTP and n-gram speculation. Only the MTP profile below allocates
+a separate draft cache.
+
+```sh
+llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
+--host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
+-c 147456 -np 1 -t 12 --poll 0 --batch-size 512 --ubatch-size 192 \
+--load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
+--temp 1.0 --top-k 20 --min-p 0.0 --spec-type draft-mtp --spec-draft-n-max 2 \
+--fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 10,12,20 \
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|gate|down)_exps[.]weight=CUDA1,^blk[.]21[.]ffn_(down)_exps[.]weight=CUDA2' \
+--mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
+```
+
+### 164K display profile
+
+Select `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-164K-Q8-Display` for 167,936 tokens.
+It leaves more room on all three GPUs and processes fresh prompts faster
+than the 192K option. Recheck the display margin with the intended
+monitors and applications running.
+
+```sh
+llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
+--host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
+-c 167936 -np 1 -t 12 --poll 0 --batch-size 1536 --ubatch-size 384 \
+--load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
+--temp 1.0 --top-k 20 --min-p 0.0 --spec-type ngram-simple --spec-draft-n-max 2 \
+--fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 11,10,21 \
+--override-tensor '^blk[.]10[.]ffn_(up|gate)_exps[.]weight=CUDA2' \
+--mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
+```
+
+### 192K long-context profile
+
+Use `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-192K-Q8-Long` for sessions
+that need an extra 48K tokens over the 144K default.
+
+```sh
+llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
+--host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
+-c 196608 -np 1 -t 12 --poll 0 --batch-size 1024 --ubatch-size 256 \
+--load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
+--temp 1.0 --top-k 20 --min-p 0.0 --spec-type ngram-simple --spec-draft-n-max 2 \
+--fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 11,10,21 \
+--override-tensor '^blk[.]10[.]ffn_(up)_exps[.]weight=CUDA2,^blk[.]10[.]ffn_(gate)_exps[.]weight=CUDA0' \
+--mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
+```
+
+The launcher supplies the model and port separately. The 164K and 192K layouts run
+blocks 0–10 on CUDA1, 11–20 on CUDA0 and 21–39 plus output on CUDA2.
+Block 10's routed up and gate tensors are 176 MiB each. At 164K,
+both move to CUDA2. At 192K, up moves to CUDA2 and gate moves to
+CUDA0 to leave enough space on CUDA2. Both layouts omit the MTP
+head and use n-gram speculation with no separate draft KV allocation.
+
+## Previous Q5 recommendation
 
 Use **12/10/18 with the 3060 Ti first (`--device CUDA1,CUDA0,CUDA2
 --tensor-split 10,12,20`), 192K context (`-c 196608`), MTP depth 2,
@@ -640,6 +723,534 @@ tokens/s** generation, 87.5% MTP acceptance), and full P8 idle return
   (main and draft) has minimal quality impact vs. `f16` and is required to
   fit 120K–192K context cleanly on 36 GB total VRAM.
 
+## 14. Qwen4 Dynamic 3.5 Q6_K on the same three cards
+
+29 December 2026. The [Unsloth Q6_K release](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/commit/5aea7075fef1a6dfdd317e8e70de2fa608038e57)
+changed the first `UD-Q6_K` shard. The Q5 variants and `UD-Q6_K_XL`
+kept their previous file hashes. We verified both Q6_K shards against
+[revision b068eecc](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/b068eeccbecff93347583944ec4d42bca763b8ce/UD-Q6_K)
+and reused the matching F16 projector on CPU.
+
+### Where the extra memory goes
+
+The 50.95 GB download includes the complete Q8_0 Engram table in shard 2.
+Put both identically prefixed shards together on the native WSL filesystem
+and select shard 1 in the launcher. Check for `lazy read enabled` in the
+startup log. The launcher needs no separate Engram flag. Keep direct I/O
+and automatic lazy reads. Loading this table eagerly would consume most
+of this machine's WSL memory budget.
+
+| Allocation in MiB | Q5_K_XL | Q6_K before moving experts | Change |
+|---|---:|---:|---:|
+| CUDA0 model | 7,308.61 | 7,716.61 | +408 |
+| CUDA1 model | 6,132.73 | 6,132.73 | 0 |
+| CUDA2 model, including MTP and output | 12,699.33 | 13,577.22 | +877.89 |
+| CUDA host | 397.85 | 397.85 | 0 |
+| CPU mapped Engram | 14,648.77 | 20,752.42 | +6,103.65 |
+
+The two models share the same 40 main blocks and one MTP block. Routed
+gate and up tensors in blocks 16–31 move from Q5_K to Q6_K (+68 MiB per
+block). The MTP block also grows by about 198 MiB. In execution order
+CUDA1 runs blocks 0–9, CUDA0 runs 10–21 and CUDA2 runs 22–39 plus MTP
+and output. This explains why the increase falls on the two larger cards.
+The CUDA keepalive patch wraps graph execution independently of tensor
+precision. Both models used the same patched CUDA 13 v1.2.0 build
+(`b13368-7b923e60a`) with keepalive enabled on GPUs 0 and 1.
+
+### Measurement controls
+
+We used one isolated monitor on the same image and read-only WSL mount,
+with one model at a time. We warmed up with 64 tokens and streamed
+the original frozen 8,192-token coding prompt. Fixed lengths ignore EOS
+to isolate throughput. Separate chat requests let the model stop normally
+and tested the resulting code in an offline container. We measured free
+VRAM every 250 ms and checked idle power after 6.5 seconds.
+
+The initial live Q5 run during downloads took 76.95 seconds for 4,096
+tokens. A later Q5 pilot reported a CUDA launch error on device 2 during
+64K prefill. Host paging was high during this period. The cause remains
+unconfirmed. Q5 recovered after a managed stop and relaunch. We excluded
+the overlapping pilots and ran the comparison after both checksums
+completed. The isolated Q5 median was 47.40 seconds.
+
+### Placement, context and batch screen
+
+These are individual 8K → 1,024 trials with seed 145, followed by a
+repeat on the same slot. Free memory is the minimum across both requests,
+in physical GPU order. The default physical split was 12/10/18, MTP
+depth 2 and Q8 caches. The 11/11/18 split moves main block 10 from
+the display card to CUDA1. In the table, "down", "gate" and "up" refer
+to routed expert tensors only. The output and MTP remain on CUDA2.
+
+| Context | Batch / microbatch | Change | Fresh s | Cached tok/s | Free MiB 0/1/2 |
+|---|---:|---|---:|---:|---|
+| 128K | 2048 / 256 | Original split | 15.68 | 98.93 | 930 / 1029 / 674 |
+| 128K | 2048 / 512 | Block 22 down to CUDA1 | 15.34 | 88.97 | 823 / 679 / 740 |
+| 160K | 2048 / 256 | Block 22 down to CUDA1 | 15.50 | 95.76 | 758 / 665 / 564 |
+| 160K | 2048 / 128 | Block 22 down to CUDA1 | 18.47 | 86.65 | 805 / 695 / 596 |
+| 160K | 512 / 256 | Block 22 down to CUDA1 | 16.01 | 94.42 | 783 / 665 / 612 |
+| 192K | 2048 / 128 | Block 22 routed experts on CPU | 51.10 | 89.02 | 612 / 753 / 694 |
+| 192K | 512 / 256 | Block 22 down to CUDA1, block 23 down to CUDA0 | 16.20 | 93.63 | 628 / 509 / 500 |
+| 128K | 512 / 256 | 11/11/18, block 10 up to CUDA2 | 16.67 | 91.56 | 1773 / 593 / 546 |
+| 128K | 512 / 256 | Same, MTP depth 1 | 17.34 | 88.03 | 1649 / 593 / 546 |
+| 128K | 512 / 256 | Same, MTP off | 18.78 | 71.35 | 1662 / 587 / 1712 |
+| 144K | 512 / 256 | 12/10/18, block 10 down and up to CUDA1 | 16.09 | 95.80 | 1324 / 565 / 558 |
+| 144K | 512 / 256 | 11/11/18, block 10 up to CUDA2, Q4_0 draft cache | 16.87 | 90.48 | 1806 / 517 / 472 |
+
+At 160K with the original split and a 256-token microbatch, the server
+reached readiness but ran out of CUDA memory on the first smoke request.
+At 192K with a 128-token microbatch, moving both gate and up tensors
+of block 22 to CUDA1 failed during CUDA warmup. Moving the entire
+routed expert set of that block to the CPU worked but took 39.64 s to
+first token. The all-GPU 192K profile left too little space on the
+4070 SUPER for multiple displays and accelerated desktop applications.
+Variations in desktop usage affect the measured margins. No triple-monitor
+load was simulated.
+
+### Paired coding and long-context results
+
+The first table shows medians over seeds 145–147 for 8K → 4,096 fresh
+responses. Acceptance pools all draft tokens. Watts sum per-card median
+board power during decode. All three configurations used the CPU F16
+projector. These comparisons include the cache, batch and placement
+changes needed to fit each configuration.
+
+| Profile | Total s | First token s | Prompt tok/s | Decode tok/s | MTP accepted | Watts | Min free MiB 0/1/2 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Q5 192K | 47.40 | 3.59 | 2,217 | 90.50 | 56.4% | 235 | 374 / 653 / 832 |
+| Q6 192K | 49.11 | 5.57 | 1,428 | 91.21 | 64.3% | 232 | 616 / 503 / 496 |
+| Q6 144K | 49.30 | 5.75 | 1,382 | 91.22 | 61.0% | 236 | 1505 / 511 / 468 |
+
+Long prompts repeat the middle of the frozen 32K source excerpt. Each
+row is one fresh request and one follow-up, with 512 generated tokens
+each. The follow-up appends the previous response and 64 more tokens.
+The server reused 66,047 tokens at 64K and 127,487 at 124K. An earlier
+pilot that *replaced* 532 trailing input tokens got zero reuse, so verify
+`cache_n` before interpreting a cached timing. This test measures speed
+and memory under load. It does not measure retrieval accuracy.
+
+| Profile | Input | Fresh first token s | Fresh decode tok/s | Follow-up first token s | Follow-up total s |
+|---|---:|---:|---:|---:|---:|
+| Q5 192K | 64K | 30.55 | 79.40 | 0.37 | 5.88 |
+| Q6 192K | 64K | 47.21 | 79.25 | 0.43 | 6.70 |
+| Q6 144K | 64K | 47.95 | 81.50 | 0.43 | 6.08 |
+| Q5 192K | 124K | 63.47 | 68.22 | 0.42 | 7.06 |
+| Q6 192K | 124K | 97.38 | 80.05 | 0.41 | 7.18 |
+| Q6 144K | 124K | 99.53 | 79.34 | 0.40 | 6.14 |
+| Q6 144K | 140K | 116.91 | 73.75 | 0.43 | 6.35 |
+
+At 140K the follow-up reused 143,871 tokens. The minima across this
+pair were 1,710 / 507 / 462 MiB free. WSL recorded no swap writes
+during the pair. Idle board power fell to 22.4 W total after 6.5 s.
+The headless cards have limited room for additional GPU workloads.
+
+The separate coding task asked for a Python priority scheduler with
+simultaneous arrivals, worker tie-breaking and zero-duration jobs. We
+used low reasoning, temperature 1, top-p 0.95, top-k 20, min-p 0 and an
+8,192-token output limit. A preliminary high-reasoning Q5 attempt used
+all 6,144 tokens on reasoning and was excluded. We checked each solution
+against 108 cases, including 100 randomized workloads and a 100,000-job
+sparse-time test. Times below include generation through natural stop
+and exclude the test runner.
+
+| Profile | Seed 145 | Seed 146 | Seed 147 | Median reasoning tokens |
+|---|---:|---:|---:|---:|
+| Q5 192K | 39.58 s pass | 38.67 s pass | 31.89 s pass | 2,939 |
+| Q6 192K | 32.57 s fail | 72.67 s pass | 32.50 s fail | 2,381 |
+| Q6 144K | 37.43 s pass | 42.75 s pass | 25.52 s fail | 2,832 |
+
+The Q6 failures mishandled zero-duration jobs. Faster wrong answers
+do not count as improvements. This one exercise and three seeds are
+insufficient to rank general coding ability or isolate the effect of
+Dynamic 3.5 calibration. The two Q6 finalists both passed a separate
+vision color test, a required structured tool call and a request via the
+legacy alias.
+
+### Live rollout
+
+The 144K profile was within 0.4% of the 192K Q6 median wall time for
+4,096 tokens. It was the largest tested all-GPU configuration that also
+kept roughly 1.5 GiB free on the display card through sustained testing.
+The live monitor loaded it in 20.5 s, passed smoke, vision, tool and
+legacy-name checks, and returned 90.26 / 91.68 tok/s on fresh / cached
+8K → 1,024 requests. The minimum free VRAM was 1,712 / 511 / 468 MiB.
+Idle power dropped to 21.8 W total. Both Q5 profiles remain saved.
+To roll back, launch `Qwen-4-35B-A3B-Q5-192K-Fast` and select it as
+default. The autostart setting remains off.
+
+## 15. Q5_K_XL with the Q8 Engram
+
+29 December 2026. We ran the live Q6 default first, then used a separate
+monitor with the same patched image, one model at a time. The Q5 runs
+used the exact same first shard. To change tables we mounted the Q6
+second shard read-only under a matching Q5 split filename in the test
+container. Both GGUF headers already identify the second file as part
+2 of 2. The original files and saved profiles stayed intact.
+
+All three matched profiles used the original 144K Fast settings, including
+11/11/18 placement, the block 10 override, 512/256 batch sizes,
+Q8 main and Q4 draft caches, MTP depth 2 and keepalive. Comparing the
+two Q5 runs isolates the table change as closely as possible on a live
+desktop. The Q6 and mixed Q5 runs share the same Q8 table. We confirmed
+lazy reads at 20,752 MiB for Q8_0 and 14,648 MiB for Q5_1. The Q5
+model buffers remained 6,698.53 / 6,566.81 / 12,875.33 MiB on physical
+GPUs 0/1/2 with either table.
+
+### Workloads and scoring
+
+- For speed we used tokenized source from this repository, after a
+  96-token warm-up. Each fresh 8K prompt generated 1,024 tokens, then
+  a follow-up appended the response and 64 input tokens and generated
+  512 more. We used seeds 213–215 and report medians. The single 64K
+  pair used seed 216 and 512 output tokens each. Fixed-length runs
+  ignored EOS. Prompt time and throughput come from server timings.
+  Elapsed time is measured at the client.
+- For quality we used fresh chat requests with low reasoning,
+  temperature 1, top-p 0.95, top-k 20 and min-p 0. Each coding problem
+  had three attempts (seeds 313–315), each capped at 4,096 tokens
+  including reasoning. We stripped Markdown fences and ran generated
+  code in a resource-limited, read-only Python 3.12 container with
+  networking disabled and no host mounts.
+- The Python cache problem combined TTL expiry, LRU eviction and
+  replacement. The route problem combined a half-price edge with
+  tie-breaking by hop count and lexicographic path. Each had 120
+  randomized cases and one stress case. The SQLite query had to group
+  events into sessions and preserve purchase ordering across 100
+  randomized databases.
+- Two 34K-token requests (seeds 313–314, 2,048 output tokens) each
+  asked for the newest successful build and artifact for six targets
+  in 1,350 out-of-order deployment records. We graded parsed JSON
+  against the original data, including failed builds and older matches.
+  A full pass requires all six pairs and no extra keys.
+
+### Speed at the same context and batch sizes
+
+| Weights + Engram | 8K prompt tok/s | 8K fresh s | 8K follow-up s | 64K prompt s | 64K fresh s | 64K follow-up s |
+|---|---:|---:|---:|---:|---:|---:|
+| Q6_K + Q8_0 | 1,367 | 17.41 | 5.16 | 53.76 | 56.18 | 5.04 |
+| Q5_K_XL + Q8_0 | 1,389 | 17.41 | 4.70 | 48.93 | 52.47 | 5.23 |
+| Q5_K_XL + Q5_1 | 1,386 | 15.84 | 4.89 | 50.51 | 53.14 | 5.93 |
+
+Fresh requests reported zero prefix reuse. Each follow-up reused
+9,215 tokens at 8K or 66,047 at 64K and processed 65 tokens. The
+follow-ups include the model's own previous output, which can differ
+between runs. The two Q5 tables gave virtually the same median 8K
+prompt throughput. Simply replacing Q6 weights with Q5 at 512/256
+did not recover the original Q5 profile's 2,217 tok/s.
+
+### Quality and time spent generating code
+
+We count a coding answer as correct only if it passes every case.
+The record column counts individual build/artifact pairs. The overall
+score counts each extraction request once. Coding time includes all
+nine requests, even unsuccessful ones, and excludes the test runner.
+Decode rate divides total generated tokens by total server decode time.
+
+| Weights + Engram | Cache | SQL | Route | Records | Overall | Coding s | Code decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q6_K + Q8_0 | 3/3 | 3/3 | 0/3 | 11/12 | 7/11 | 299.56 | 86.33 |
+| Q5_K_XL + Q8_0 | 1/3 | 1/3 | 1/3 | 12/12 | 5/11 | 307.80 | 79.96 |
+| Q5_K_XL + Q5_1 | 2/3 | 3/3 | 0/3 | 10/12 | 6/11 | 285.71 | 83.66 |
+
+Q6 and original Q5 both ran out of tokens on all three route attempts.
+Original Q5 also stopped once with an empty final answer on the cache
+task. Mixed Q5 exhausted the budget twice on the cache and once on the
+route. Two of its SQL queries referenced unavailable columns. Its second
+completed route solution passed 87/121 checks and missed the case where
+source and destination coincide. The retrieval errors on Q6 and original
+Q5 were older successful builds.
+
+Q6 delivered the most correct coding answers at this output limit.
+The mixed model was the only one to solve a route attempt or retrieve
+every record. We found no consistent advantage from increasing Q5's
+Engram precision. Three problems with repeated seeds and two extraction
+prompts are a small sample. The 4,096-token limit rewards concise
+reasoning, and the results cannot establish a general quality ranking.
+
+### Display margin and larger batches
+
+At 144K, minimum free VRAM on the 4070 SUPER was 755 MiB with Q6,
+1,128 MiB with mixed Q5 and 581 MiB with original Q5. The two Q5
+profiles used identical GPU allocations. Desktop activity varied,
+so these minima are observations across sequential tests. We did
+not simulate a three-monitor load.
+
+We also ran the speed tests alone with mixed Q5 at 160K and a
+2,048/512 batch and microbatch. With block 21's routed experts on
+CUDA2, the 3060 Ti failed to allocate a 528 MiB compute buffer.
+Leaving block 21's down projection on CUDA0 and moving block 10's
+down projection from CUDA1 to CUDA2 freed 210 MiB on the 3060 Ti.
+The working override for the 11/11/18 split was
+
+```sh
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|down)_exps[.]weight=CUDA2,^blk[.]21[.]ffn_(up|gate)_exps[.]weight=CUDA2'
+```
+
+This profile reached 1,770 prompt tok/s at 8K, with 16.19 s fresh
+and 4.77 s cached. At 64K it took 48.20 s to process the prompt,
+53.33 s overall and 7.98 s on the follow-up. Minimum free VRAM was
+1,316 / 502 / 439 MiB. This tests a 160K allocation with inputs up
+to 64K. Quality at that placement and performance near the context
+limit remain untested. We kept Q6 at 144K as the saved default.
+
+## 16. Redistributing Q6 experts for the display
+
+29 December 2026. We held the Q6_K weights, lazy Q8_0 Engram, patched
+CUDA 13 v1.2.0 image, 144K context, physical split 11/11/18, MTP depth
+2 and Q4_0 draft cache constant. We used the same real GPUs and the
+section 15 speed test in an isolated monitor. The first live 8K prefill
+after idle took 22.95 s. We repeated the control in isolation and used
+that result for the placement comparison.
+
+### Placement and batch screen
+
+Each row uses seed 214, 8K input, 1,024 generated tokens and a cached
+512-token follow-up. GPU numbers are physical IDs. All rows keep the
+block 10 up projection on CUDA2. Only the CPU trial moves the MTP
+feed-forward tensors to host memory. A single result can be affected by
+desktop traffic and by the generated text's speculative acceptance rate.
+
+| Main K/V | Batch / microbatch | Extra expert moves | Prompt tok/s | Fresh s | Cached s | Min free MiB 0/1/2 |
+|---|---:|---|---:|---:|---:|---|
+| Q8/Q8 | 512/256 | Control | 1,298 | 17.18 | 5.07 | 828 / 518 / 473 |
+| Q8/Q8 | 512/256 | MTP on CPU, block 21 routed experts to GPU 2 | 249 | 45.05 | 6.66 | 1,458 / 500 / 661 |
+| Q8/Q8 | 1152/288 | None | 1,486 | 15.71 | 6.18 | 867 / 510 / 449 |
+| Q8/Q8 | 1536/384 | None | 1,643 | 14.06 | 5.44 | 881 / 486 / 407 |
+| Q8/Q4 | 1024/256 | Block 11 up to GPU 2 | 1,372 | 16.78 | 6.93 | 1,112 / 590 / 459 |
+| Q5/Q5 | 1024/256 | Block 21 down to GPU 2 | 1,238 | 17.04 | 4.67 | 1,240 / 654 / 583 |
+| Q5/Q5 | 1536/384 | None | 1,612 | 13.28 | 4.61 | 1,000 / 622 / 745 |
+| Q4/Q4 | 1024/256 | Block 11 gate to GPU 1, block 21 down to GPU 2 | 1,162 | 16.00 | 4.81 | 1,531 / 522 / 695 |
+| Q5/Q5 | 1536/384 | Block 11 gate to GPU 1, block 21 down to GPU 2 | 1,541 | 14.02 | 4.85 | 1,469 / 446 / 533 |
+
+All cache types above use the `_0` variant. The Q8/Q8 configuration
+with 512/128 batches, block 11 gate to GPU 1 and block 21 up to GPU 2
+reached readiness but exited with code -6 during smoke. Diagnostics
+did not establish the cause. We excluded that configuration.
+
+### Memory accounting
+
+The two additional moves reduce GPU 0 model buffers from 7,106.53 to
+6,720.53 MiB. GPU 1 takes the 176 MiB gate tensor and GPU 2 takes the
+210 MiB down tensor. Switching both main caches to Q5_0 drops the total
+KV and indexer buffers from 1,912.5 to 1,237.5 MiB across all cards.
+On GPU 0 this saves another 202.5 MiB, while the larger microbatch
+costs about 29 MiB more compute space. That leaves about 560 MiB more
+for the desktop at the same background load. The headless cards have
+little capacity for other GPU workloads.
+
+### Validation at 144K
+
+The historical `144K-Display` profile used both expert moves, 1,536/384 batches
+and Q5_0 for the main keys and values. The model weights are still
+Q6_K, the Engram is Q8_0 and the draft cache is Q4_0. The table
+compares the matched section 15 Q6 tests with the same seeds and inputs.
+The 8K rows are medians of three runs. Longer prompts had one run each.
+
+| Profile | Input | Prompt tok/s | Fresh s | Cached s | Reused tokens |
+|---|---:|---:|---:|---:|---:|
+| Fast | 8K | 1,367 | 17.41 | 5.16 | 9,215 |
+| Display | 8K | 1,507 | 14.14 | 4.76 | 9,215 |
+| Fast | 64K | 1,219 | 56.18 | 5.04 | 66,047 |
+| Display | 64K | 1,389 | 50.33 | 6.05 | 66,047 |
+| Display | 132K | 1,295 | 105.37 | 7.39 | 135,679 |
+
+At 132K the follow-up processed 65 tokens and generated 512 at
+69.59 tok/s. At least 1,461 MiB remained free on GPU 0 during that
+pair. This measures capacity and throughput. Retrieval accuracy was
+checked separately at 34K. The 64K follow-up took about a second
+longer on Display. Fresh requests were faster on Display,
+but the generated output and draft acceptance vary across profiles.
+
+We repeated the section 15 quality tests. Display ran both extraction
+requests and seed 313 in isolation, then seeds 314 and 315 in the
+installed monitor after checking vision, tool calling and the Q5 alias.
+
+| Profile | Cache | SQL | Route | Records | Overall | Coding s | Code decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fast | 3/3 | 3/3 | 0/3 | 11/12 | 7/11 | 299.56 | 86.33 |
+| Display | 1/3 | 3/3 | 0/3 | 12/12 | 6/11 | 305.15 | 83.00 |
+
+Display exhausted the limit on all three route attempts and one cache
+attempt. Another cache solution lost LRU ordering and passed 83 of 121
+checks. Changing cache precision, placement and batch sizes together
+prevents attributing those differences to any one change.
+
+We selected Display for its extra VRAM on the display GPU and faster
+fresh prompts. Minimum observed free VRAM across the Display suite was
+923 / 434 / 523 MiB, sampled every 250 ms. The live default was verified
+with both aliases and the existing autostart preference stayed off.
+
+## 17. Q8 KV at 144K to 192K
+
+29 December 2026. We replaced the lower-precision Q6 settings, including
+the draft KV cache. The 144K Fast profile still uses MTP depth 2 with
+Q8_0 on both the main and draft paths. The 144K Display profile now
+disables MTP and moves all three block 21 routed projections to CUDA2.
+Disabling MTP releases the draft weights and cache. This makes room
+for extra KV and an additional main block on CUDA2 at larger contexts.
+All trials used the original Q6_K shards and the same keepalive patch.
+
+### Fit and throughput
+
+One paired seed (214) from section 15 per row, with 8,192 freshly
+evaluated input tokens, 1,024 generated tokens and a cached 512-token
+follow-up. GPU minima in MiB are in physical order, starting with
+the display card. The measurements include desktop activity at the
+time of each request. We did not simulate a triple-monitor load.
+
+| Context | Speculation | Batch / microbatch | Prompt tok/s | Fresh s | Cached s | Min free MiB 0/1/2 |
+|---|---|---|---:|---:|---:|---|
+| 144K | draft-mtp | 1024/256 | 1,384 | 16.76 | 5.10 | 1,074 / 518 / 543 |
+| 144K | none | 1024/256 | 1,410 | 20.19 | 7.51 | 1,521 / 512 / 939 |
+| 160K | draft-mtp | 1024/256 | 1,379 | 17.31 | 5.17 | 780 / 442 / 597 |
+| 160K | none | 1536/384 | 1,730 | 19.07 | 7.48 | 1,185 / 402 / 977 |
+| 164K | none | 1536/384 | 1,950 | 17.75 | 7.19 | 1,772 / 558 / 505 |
+| 164K | ngram-simple | 1536/384 | 1,948 | 10.61 | 1.86 | 1,793 / 558 / 501 |
+| 176K | none | 1152/288 | 1,820 | 18.11 | 7.28 | 1,736 / 526 / 425 |
+| 192K | none | 1024/256 | 1,642 | 18.70 | 7.33 | 1,470 / 456 / 469 |
+| 192K | ngram-simple | 1024/256 | 1,574 | 14.35 | 6.77 | 1,456 / 456 / 469 |
+
+The initial 192K placement kept 11 main blocks on each smaller GPU
+and failed to allocate a 452 MiB compute buffer on the 3060 Ti.
+Moving block 21 from the 4070 SUPER to the 5060 Ti and reassigning
+the two block 10 tensors at the top of this document resolved it.
+The successful 192K loader reported 2,040 MiB for main KV and
+510 MiB for the indexer. The 164K buffers were 1,742.5 and 435.62 MiB.
+
+### Fresh code and near-capacity retrieval
+
+The fixed-length workload repeats source and ignores EOS. With n-gram
+speculation, the 164K follow-up accepted 490 of 490 proposals and
+reached 324 tok/s. That rate is unrepresentative of fresh code. We
+also used the two section 15 tasks below with seed 313 and a 4,096-token
+cap. Each cell gives checks passed and generation throughput.
+
+| Profile | SQLite sessions | Python TTL/LRU cache |
+|---|---:|---:|
+| 164K without speculation | 100/100 at 71.0 tok/s | Hit limit at 70.5 tok/s |
+| 164K n-gram | 100/100 at 61.7 tok/s | 121/121 at 64.8 tok/s |
+| 192K n-gram | 100/100 at 62.6 tok/s | Hit limit at 66.3 tok/s |
+
+We used the same six target pairs in two synthetic deployment logs
+with older successes and higher-numbered failures. Each request used
+seed 313, low reasoning, up to 3,072 output tokens and no prefix reuse.
+Both n-gram profiles returned all six correct build and artifact pairs.
+
+| Context | Records | Input tokens | Prompt s | Decode tok/s | Total s | Min free MiB 0/1/2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 164K | 6,400 | 160,193 | 85.09 | 38.45 | 152.76 | 1,785 / 548 / 493 |
+| 192K | 7,500 | 187,668 | 124.67 | 38.00 | 159.97 | 1,473 / 450 / 463 |
+
+These are single runs with different input and completion lengths.
+They demonstrate usable capacity on this workload. The sample is
+too small to rank general answer quality. We selected 164K for daily
+use and kept the 192K option. The installed 164K profile passed the
+smoke, vision, structured tool call and legacy alias checks. Autostart
+remains off.
+
+## 18. 144K Q8 with MTP and display headroom
+
+29 December 2026. We revisited MTP depth 2 with 147,456 tokens,
+Q8_0 on all four cache flags, and the same Q6_K weights, lazy Q8
+Engram, CPU projector and patched CUDA 13 image as section 17.
+The loader confirmed 1,530 MiB main KV and 153 MiB draft KV, plus
+382.5 MiB and 38.25 MiB for the two indexers.
+
+### Expert placement
+
+Physical GPU order is 4070 SUPER / 3060 Ti / 5060 Ti. We used the
+section 17 fixed-length prompt and follow-up with seed 214. The GPU
+column gives minimum free MiB across both requests. The earlier Fast
+profile moved the block 10 up projection to the display card.
+
+| Physical split and routed tensors | Batch / microbatch | Prompt tok/s | Fresh decode tok/s | Cached decode tok/s | Free MiB 0/1/2 |
+|---|---|---:|---:|---:|---|
+| Prior 144K Fast | 1024/256 | 1,384 | 86.3 | 101.4 | 1,074 / 518 / 543 |
+| 11/11/18, no routed overrides | 512/128 | 1,043 | 97.2 | 113.9 | 1,301 / 370 / 595 |
+| 11/11/18, move block 21 down | 512/128 | 978 | 95.2 | 115.7 | 1,511 / 370 / 385 |
+| 11/11/18, move block 21 down | 512/192 | 1,126 | 104.5 | 115.6 | 1,497 / 354 / 367 |
+| 12/10/18, move blocks 10 and 21 experts | 512/192 | 1,113 | 114.1 | 110.9 | 1,445 / 404 / 367 |
+
+Moving the block 21 down projection to the 5060 Ti freed 210 MiB on
+the display card. With 11/11/18 and a 512/256 batch, the first smoke
+request failed with CUDA out of memory on the 3060 Ti. Three other
+11/11/18 attempts at batch 1,024 exited with signal 6 on first
+inference. These used the block 21 up projection at microbatch 192
+or the down projection at 160 and 256. Their logs did not establish
+the cause.
+
+In the last row we moved block 10 from the 3060 Ti to the 4070 SUPER
+but kept its three routed projections on the 3060 Ti. This freed
+48 MiB on the 3060 Ti. The block 21 down projection stayed on the
+5060 Ti. The model buffers measured 6,944.61 / 6,694.73 /
+13,787.22 MiB. The MTP block stayed on the 5060 Ti. See the
+[144K launch command](#144k-mtp-default) for the exact overrides.
+
+### Coding results
+
+At seeds 214 and 215, the 12/10/18 layout accepted 1,361 of 1,369
+draft tokens during fixed-length fresh generation. The repetitive
+output inflates the rates. We used this layout to repeat the three
+section 15 coding tasks with seeds 313–315, the same offline grader
+and a 4,096-token limit including reasoning. Throughput divides total
+generated tokens by server decode time across all attempts. Elapsed
+time sums client timings. A pass requires all cases to succeed.
+
+| Task | Passed | Hit limit | Decode tok/s | Elapsed s |
+|---|---:|---:|---:|---:|
+| SQLite sessions | 3/3 | 0 | 100.0 | 40.0 |
+| Python TTL/LRU | 2/3 | 1 | 82.7 | 100.9 |
+| Python routing | 0/3 | 3 | 78.6 | 148.8 |
+| All coding attempts | 5/9 | 4 | 82.9 | 289.6 |
+
+On the two exercises shared with section 17 at seed 313, 144K MTP
+passed 100/100 SQL databases at 100.8 tok/s and 121/121 cache cases
+at 85.9 tok/s. Together they took 35.3 seconds at 93.4 tok/s versus
+51.4 seconds at 63.5 tok/s for 164K n-gram. The outputs differed
+in length. The 11/11/18 layout at 512/192 passed SQL at 104.2 tok/s
+but generated a cache implementation with an unbound local variable
+at 93.8 tok/s. This small sample cannot establish a quality ranking.
+
+The five completed solutions averaged 91.9 tok/s. All four misses
+exhausted the budget before returning usable answers. In a separate
+check after a second launch, we allowed 8,192 output tokens on the
+seed 313 routing prompt. It generated 8,192 tokens at
+80.5 tok/s and reached the larger cap. This retry is excluded
+from the table.
+
+### Long input and desktop use
+
+At 5,600 deployment records with the same six targets as section 17,
+the 144K profile processed 140,166 tokens in 133.47 seconds
+(1,050 tok/s), generated 1,483 tokens at 93.9 tok/s and returned
+five correct pairs. It selected an older successful build for one
+target. The 164K run obtained six of six at 160,193 tokens with
+1,883 tok/s prompt processing. The different lengths and single
+trials limit this comparison.
+
+The 144K layout left 1,445 MiB free on the 4070 SUPER in both 8K
+pairs. During the nine coding requests this dipped to 548 MiB on the
+third cache run. The other two GPUs stayed at or above 400 and
+363 MiB during coding. The long-input minima were 959 / 398 / 359
+MiB. These samples include changing desktop activity. We did not
+simulate a triple-monitor workload.
+
+### Deployment check
+
+We initially restored 164K after benchmarking. The operator then
+selected 144K MTP as the default. On 29 December 2026 we deployed the
+[history parser fix](https://github.com/ridaken/llama-monitor/pull/48)
+on the installed image. Both `llama-server` and `libggml-cuda.so`
+retained their pre-deployment SHA-256 hashes. The loader reported
+keepalive on GPUs 0 and 1, lazy Engram reads, 147,456 cache cells,
+Q8_0 keys and values for both caches, and active `draft-mtp`.
+
+Generating the word `Error` produced one completed history row. A
+separate seed 313 SQL speed check generated 512 tokens at 97.7 tok/s
+with 306 of 409 MTP proposals accepted. This short run stopped at
+the output cap and did not assess SQL correctness. Use the graded
+results above for comparisons.
+
 ## Maintaining this record
 
 After each Qwen4 test, append its date, build, workload, controlled
@@ -651,4 +1262,6 @@ is in the ignored `test-results/qwen4-*` directories named `phase1`,
 `mtp`, `placement`, `splits` and `sustained`. The CUDA workload results
 are in `test-results/qwen4-clocks/traffic`. The screening, keepalive
 tuning, long-context, 4K-HDR `12/10/18`, and paired validation results are
-in `test-results/qwen4-opt`.
+in `test-results/qwen4-opt`. The Dynamic 3.5 measurements and launcher
+details were recorded under `test-results/q6-d35`. Sections 15–18
+used the ignored `test-results/paired` directory.
