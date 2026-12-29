@@ -5,21 +5,39 @@ and Unsloth Dynamic 3.5 UD-Q6_K on a 4070 SUPER driving the desktop,
 a 3060 Ti and a 5060 Ti. Sections 1–13 cover the original Q5 tuning.
 [Section 14](#14-qwen4-dynamic-35-q6_k-on-the-same-three-cards) compares
 the quantizations and documents the Q6 placement tests.
-[Section 15](#15-q5_k_xl-with-the-q8-engram) compares the Q6 default,
+[Section 15](#15-q5_k_xl-with-the-q8-engram) compares the original Q6 profile,
 Q5 with the Q8 Engram, and Q5 with its original table.
+[Section 16](#16-redistributing-q6-experts-for-the-display) tests Q6
+expert placement, prompt batches and KV cache precision.
 
 ## Q6 recommendation for a multi-display desktop
 
 Use **144K context, physical split 11/11/18 and MTP depth 2**. The
-192K all-GPU Q6 layout was only 0.19 s faster on the median 4,096-token
-response and left about 600 MiB free on the display GPU. The 144K profile
-left at least 1,505 MiB there during the same three trials. A later
-desktop session dipped to 755 MiB with that profile, so recheck the
-margin under normal display and browser load. For workloads
-dominated by fresh, long prompts, the previous Q5 profile still has a
-substantial prompt-processing advantage and 48K more context.
+saved default is `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Display`. It
+frees about 560 MiB on the 4070 SUPER compared with the original
+`144K-Fast` profile. Display uses Q5_0 for main KV and processes fresh
+prompts faster. Fast retains Q8_0 KV and passed more coding attempts
+in the small comparison in section 16. Both profiles use Q6_K weights.
 
-The saved default is `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Fast`.
+### Display profile
+
+Use the Fast command below with these three lines replacing its
+corresponding context, cache and override lines.
+
+```sh
+-c 147456 -np 1 -t 12 --poll 0 --batch-size 1536 --ubatch-size 384 \
+--load-mode dio --jinja -ctk q5_0 -ctv q5_0 -ctkd q4_0 -ctvd q4_0 -mg 2 -bs \
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up)_exps[.]weight=CUDA2,^blk[.]11[.]ffn_(gate)_exps[.]weight=CUDA1,^blk[.]21[.]ffn_(down)_exps[.]weight=CUDA2'
+```
+
+### Original Fast profile
+
+To roll back, launch `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Fast` and
+select it as default. The 192K all-GPU Q6 layout was only 0.19 s faster
+on the median 4,096-token response and left about 600 MiB free on the
+display GPU. Fast left at least 1,505 MiB there during the same three
+trials. A later desktop session dipped to 755 MiB with Fast.
+
 With `GGML_CUDA_KEEPALIVE=1` and the patched v1.2.0 image described below,
 use these settings. The launcher supplies the model and port separately.
 
@@ -843,7 +861,7 @@ second shard read-only under a matching Q5 split filename in the test
 container. Both GGUF headers already identify the second file as part
 2 of 2. The original files and saved profiles stayed intact.
 
-All three matched profiles used the 144K Q6 settings above, including
+All three matched profiles used the 144K Fast settings above, including
 11/11/18 placement, the block 10 override, 512/256 batch sizes,
 Q8 main and Q4 draft caches, MTP depth 2 and keepalive. Comparing the
 two Q5 runs isolates the table change as closely as possible on a live
@@ -949,6 +967,93 @@ and 4.77 s cached. At 64K it took 48.20 s to process the prompt,
 to 64K. Quality at that placement and performance near the context
 limit remain untested. We kept Q6 at 144K as the saved default.
 
+## 16. Redistributing Q6 experts for the display
+
+29 December 2026. We held the Q6_K weights, lazy Q8_0 Engram, patched
+CUDA 13 v1.2.0 image, 144K context, physical split 11/11/18, MTP depth
+2 and Q4_0 draft cache constant. We used the same real GPUs and the
+section 15 speed test in an isolated monitor. The first live 8K prefill
+after idle took 22.95 s. We repeated the control in isolation and used
+that result for the placement comparison.
+
+### Placement and batch screen
+
+Each row uses seed 214, 8K input, 1,024 generated tokens and a cached
+512-token follow-up. GPU numbers are physical IDs. All rows keep the
+block 10 up projection on CUDA2. Only the CPU trial moves the MTP
+feed-forward tensors to host memory. A single result can be affected by
+desktop traffic and by the generated text's speculative acceptance rate.
+
+| Main K/V | Batch / microbatch | Extra expert moves | Prompt tok/s | Fresh s | Cached s | Min free MiB 0/1/2 |
+|---|---:|---|---:|---:|---:|---|
+| Q8/Q8 | 512/256 | Control | 1,298 | 17.18 | 5.07 | 828 / 518 / 473 |
+| Q8/Q8 | 512/256 | MTP on CPU, block 21 routed experts to GPU 2 | 249 | 45.05 | 6.66 | 1,458 / 500 / 661 |
+| Q8/Q8 | 1152/288 | None | 1,486 | 15.71 | 6.18 | 867 / 510 / 449 |
+| Q8/Q8 | 1536/384 | None | 1,643 | 14.06 | 5.44 | 881 / 486 / 407 |
+| Q8/Q4 | 1024/256 | Block 11 up to GPU 2 | 1,372 | 16.78 | 6.93 | 1,112 / 590 / 459 |
+| Q5/Q5 | 1024/256 | Block 21 down to GPU 2 | 1,238 | 17.04 | 4.67 | 1,240 / 654 / 583 |
+| Q5/Q5 | 1536/384 | None | 1,612 | 13.28 | 4.61 | 1,000 / 622 / 745 |
+| Q4/Q4 | 1024/256 | Block 11 gate to GPU 1, block 21 down to GPU 2 | 1,162 | 16.00 | 4.81 | 1,531 / 522 / 695 |
+| Q5/Q5 | 1536/384 | Block 11 gate to GPU 1, block 21 down to GPU 2 | 1,541 | 14.02 | 4.85 | 1,469 / 446 / 533 |
+
+All cache types above use the `_0` variant. The Q8/Q8 configuration
+with 512/128 batches, block 11 gate to GPU 1 and block 21 up to GPU 2
+reached readiness but exited with code -6 during smoke. Diagnostics
+did not establish the cause. We excluded that configuration.
+
+### Memory accounting
+
+The two additional moves reduce GPU 0 model buffers from 7,106.53 to
+6,720.53 MiB. GPU 1 takes the 176 MiB gate tensor and GPU 2 takes the
+210 MiB down tensor. Switching both main caches to Q5_0 drops the total
+KV and indexer buffers from 1,912.5 to 1,237.5 MiB across all cards.
+On GPU 0 this saves another 202.5 MiB, while the larger microbatch
+costs about 29 MiB more compute space. That leaves about 560 MiB more
+for the desktop at the same background load. The headless cards have
+little capacity for other GPU workloads.
+
+### Validation at 144K
+
+The `144K-Display` profile uses both expert moves, 1,536/384 batches
+and Q5_0 for the main keys and values. The model weights are still
+Q6_K, the Engram is Q8_0 and the draft cache is Q4_0. The table
+compares the matched section 15 Q6 tests with the same seeds and inputs.
+The 8K rows are medians of three runs. Longer prompts had one run each.
+
+| Profile | Input | Prompt tok/s | Fresh s | Cached s | Reused tokens |
+|---|---:|---:|---:|---:|---:|
+| Fast | 8K | 1,367 | 17.41 | 5.16 | 9,215 |
+| Display | 8K | 1,507 | 14.14 | 4.76 | 9,215 |
+| Fast | 64K | 1,219 | 56.18 | 5.04 | 66,047 |
+| Display | 64K | 1,389 | 50.33 | 6.05 | 66,047 |
+| Display | 132K | 1,295 | 105.37 | 7.39 | 135,679 |
+
+At 132K the follow-up processed 65 tokens and generated 512 at
+69.59 tok/s. At least 1,461 MiB remained free on GPU 0 during that
+pair. This measures capacity and throughput. Retrieval accuracy was
+checked separately at 34K. The 64K follow-up took about a second
+longer on Display. Fresh requests were faster on Display,
+but the generated output and draft acceptance vary across profiles.
+
+We repeated the section 15 quality tests. Display ran both extraction
+requests and seed 313 in isolation, then seeds 314 and 315 in the
+installed monitor after checking vision, tool calling and the Q5 alias.
+
+| Profile | Cache | SQL | Route | Records | Overall | Coding s | Code decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fast | 3/3 | 3/3 | 0/3 | 11/12 | 7/11 | 299.56 | 86.33 |
+| Display | 1/3 | 3/3 | 0/3 | 12/12 | 6/11 | 305.15 | 83.00 |
+
+Display exhausted the limit on all three route attempts and one cache
+attempt. Another cache solution lost LRU ordering and passed 83 of 121
+checks. Changing cache precision, placement and batch sizes together
+prevents attributing those differences to any one change.
+
+We selected Display for its extra VRAM on the display GPU and faster
+fresh prompts. Minimum observed free VRAM across the Display suite was
+923 / 434 / 523 MiB, sampled every 250 ms. The live default was verified
+with both aliases and the existing autostart preference stayed off.
+
 ## Maintaining this record
 
 After each Qwen4 test, append its date, build, workload, controlled
@@ -961,4 +1066,5 @@ is in the ignored `test-results/qwen4-*` directories named `phase1`,
 are in `test-results/qwen4-clocks/traffic`. The screening, keepalive
 tuning, long-context, 4K-HDR `12/10/18`, and paired validation results are
 in `test-results/qwen4-opt`. The Dynamic 3.5 measurements and launcher
-details are in the ignored `test-results/q6-d35` directory.
+details were recorded under `test-results/q6-d35`. Sections 15 and 16
+used the ignored `test-results/paired` directory.
