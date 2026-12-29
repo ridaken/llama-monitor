@@ -21,12 +21,35 @@ target 144K or more. All current Q6 profiles use the same Q6_K model,
 lazy Q8_0 Engram, CPU F16 projector and patched CUDA 13 v1.2.0 image
 with `GGML_CUDA_KEEPALIVE=1`. The Q5 alias is for existing clients.
 
-For faster generation on short prompts, see the
-[144K MTP profile](#18-144k-q8-with-mtp-and-display-headroom).
+### 144K MTP default
+
+On 29 December 2026 the operator chose
+`Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Q8-MTP` for daily coding.
+This is the saved default. Autostart remains off. Check the active
+profile and saved default separately with `python cli.py status --json`
+before a restart. The older 144K Fast and Display presets have different
+expert placements.
+
+The [matched coding tests](#18-144k-q8-with-mtp-and-display-headroom)
+favored MTP for generation. Use 164K for more display headroom or large
+fresh prompts, and 192K for longer sessions. The Q8 Engram works with
+both MTP and n-gram speculation. Only the MTP profile below allocates
+a separate draft cache.
+
+```sh
+llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
+--host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
+-c 147456 -np 1 -t 12 --poll 0 --batch-size 512 --ubatch-size 192 \
+--load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
+--temp 1.0 --top-k 20 --min-p 0.0 --spec-type draft-mtp --spec-draft-n-max 2 \
+--fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 10,12,20 \
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|gate|down)_exps[.]weight=CUDA1,^blk[.]21[.]ffn_(down)_exps[.]weight=CUDA2' \
+--mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
+```
 
 ### 164K display profile
 
-The running and saved default is `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-164K-Q8-Display`.
+Select `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-164K-Q8-Display` for 167,936 tokens.
 It leaves more room on all three GPUs and processes fresh prompts faster
 than the 192K option. Recheck the display margin with the intended
 monitors and applications running.
@@ -45,7 +68,7 @@ llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
 ### 192K long-context profile
 
 Use `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-192K-Q8-Long` for sessions
-that need an extra 28K tokens before compaction.
+that need an extra 48K tokens over the 144K default.
 
 ```sh
 llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
@@ -58,7 +81,7 @@ llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
 --mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
 ```
 
-The launcher supplies the model and port separately. Both layouts run
+The launcher supplies the model and port separately. The 164K and 192K layouts run
 blocks 0–10 on CUDA1, 11–20 on CUDA0 and 21–39 plus output on CUDA2.
 Block 10's routed up and gate tensors are 176 MiB each. At 164K,
 both move to CUDA2. At 192K, up moves to CUDA2 and gate moves to
@@ -1160,18 +1183,8 @@ In the last row we moved block 10 from the 3060 Ti to the 4070 SUPER
 but kept its three routed projections on the 3060 Ti. This freed
 48 MiB on the 3060 Ti. The block 21 down projection stayed on the
 5060 Ti. The model buffers measured 6,944.61 / 6,694.73 /
-13,787.22 MiB. The MTP block stayed on the 5060 Ti.
-
-```sh
-llama-server -m /models/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --port 8001 \
---host 0.0.0.0 --alias Qwen-4-35B-A3B-Dynamic3.5-Q6_K,Qwen-4-35B-A3B-Q5 \
--c 147456 -np 1 -t 12 --poll 0 --batch-size 512 --ubatch-size 192 \
---load-mode dio --jinja -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -mg 2 -bs \
---temp 1.0 --top-k 20 --min-p 0.0 --spec-type draft-mtp --spec-draft-n-max 2 \
---fit off --gpu-layers all --split-mode layer --device CUDA1,CUDA0,CUDA2 --tensor-split 10,12,20 \
---override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|gate|down)_exps[.]weight=CUDA1,^blk[.]21[.]ffn_(down)_exps[.]weight=CUDA2' \
---mmproj /models/Qwen4-35B-A3B-mmproj-F16.gguf --no-mmproj-offload
-```
+13,787.22 MiB. The MTP block stayed on the 5060 Ti. See the
+[144K launch command](#144k-mtp-default) for the exact overrides.
 
 ### Coding results
 
@@ -1222,11 +1235,21 @@ third cache run. The other two GPUs stayed at or above 400 and
 MiB. These samples include changing desktop activity. We did not
 simulate a triple-monitor workload.
 
-We saved `Qwen-4-35B-A3B-Dynamic3.5-Q6_K-144K-Q8-MTP` for
-generation-heavy sessions. The installed monitor passed smoke,
-vision, tool-call and legacy-alias checks. We restored 164K as the
-running default for its extra display margin, larger context and
-faster prompt processing.
+### Deployment check
+
+We initially restored 164K after benchmarking. The operator then
+selected 144K MTP as the default. On 29 December 2026 we deployed the
+[history parser fix](https://github.com/ridaken/llama-monitor/pull/48)
+on the installed image. Both `llama-server` and `libggml-cuda.so`
+retained their pre-deployment SHA-256 hashes. The loader reported
+keepalive on GPUs 0 and 1, lazy Engram reads, 147,456 cache cells,
+Q8_0 keys and values for both caches, and active `draft-mtp`.
+
+Generating the word `Error` produced one completed history row. A
+separate seed 313 SQL speed check generated 512 tokens at 97.7 tok/s
+with 306 of 409 MTP proposals accepted. This short run stopped at
+the output cap and did not assess SQL correctness. Use the graded
+results above for comparisons.
 
 ## Maintaining this record
 
