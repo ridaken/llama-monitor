@@ -5,13 +5,17 @@ and Unsloth Dynamic 3.5 UD-Q6_K on a 4070 SUPER driving the desktop,
 a 3060 Ti and a 5060 Ti. Sections 1–13 cover the original Q5 tuning.
 [Section 14](#14-qwen4-dynamic-35-q6_k-on-the-same-three-cards) compares
 the quantizations and documents the Q6 placement tests.
+[Section 15](#15-q5_k_xl-with-the-q8-engram) compares the Q6 default,
+Q5 with the Q8 Engram, and Q5 with its original table.
 
 ## Q6 recommendation for a multi-display desktop
 
 Use **144K context, physical split 11/11/18 and MTP depth 2**. The
 192K all-GPU Q6 layout was only 0.19 s faster on the median 4,096-token
 response and left about 600 MiB free on the display GPU. The 144K profile
-left at least 1,505 MiB there during the same three trials. For workloads
+left at least 1,505 MiB there during the same three trials. A later
+desktop session dipped to 755 MiB with that profile, so recheck the
+margin under normal display and browser load. For workloads
 dominated by fresh, long prompts, the previous Q5 profile still has a
 substantial prompt-processing advantage and 48K more context.
 
@@ -829,6 +833,121 @@ legacy-name checks, and returned 90.26 / 91.68 tok/s on fresh / cached
 Idle power dropped to 21.8 W total. Both Q5 profiles remain saved.
 To roll back, launch `Qwen-4-35B-A3B-Q5-192K-Fast` and select it as
 default. The autostart setting remains off.
+
+## 15. Q5_K_XL with the Q8 Engram
+
+29 December 2026. We ran the live Q6 default first, then used a separate
+monitor with the same patched image, one model at a time. The Q5 runs
+used the exact same first shard. To change tables we mounted the Q6
+second shard read-only under a matching Q5 split filename in the test
+container. Both GGUF headers already identify the second file as part
+2 of 2. The original files and saved profiles stayed intact.
+
+All three matched profiles used the 144K Q6 settings above, including
+11/11/18 placement, the block 10 override, 512/256 batch sizes,
+Q8 main and Q4 draft caches, MTP depth 2 and keepalive. Comparing the
+two Q5 runs isolates the table change as closely as possible on a live
+desktop. The Q6 and mixed Q5 runs share the same Q8 table. We confirmed
+lazy reads at 20,752 MiB for Q8_0 and 14,648 MiB for Q5_1. The Q5
+model buffers remained 6,698.53 / 6,566.81 / 12,875.33 MiB on physical
+GPUs 0/1/2 with either table.
+
+### Workloads and scoring
+
+- For speed we used tokenized source from this repository, after a
+  96-token warm-up. Each fresh 8K prompt generated 1,024 tokens, then
+  a follow-up appended the response and 64 input tokens and generated
+  512 more. We used seeds 213–215 and report medians. The single 64K
+  pair used seed 216 and 512 output tokens each. Fixed-length runs
+  ignored EOS. Prompt time and throughput come from server timings.
+  Elapsed time is measured at the client.
+- For quality we used fresh chat requests with low reasoning,
+  temperature 1, top-p 0.95, top-k 20 and min-p 0. Each coding problem
+  had three attempts (seeds 313–315), each capped at 4,096 tokens
+  including reasoning. We stripped Markdown fences and ran generated
+  code in a resource-limited, read-only Python 3.12 container with
+  networking disabled and no host mounts.
+- The Python cache problem combined TTL expiry, LRU eviction and
+  replacement. The route problem combined a half-price edge with
+  tie-breaking by hop count and lexicographic path. Each had 120
+  randomized cases and one stress case. The SQLite query had to group
+  events into sessions and preserve purchase ordering across 100
+  randomized databases.
+- Two 34K-token requests (seeds 313–314, 2,048 output tokens) each
+  asked for the newest successful build and artifact for six targets
+  in 1,350 out-of-order deployment records. We graded parsed JSON
+  against the original data, including failed builds and older matches.
+  A full pass requires all six pairs and no extra keys.
+
+### Speed at the same context and batch sizes
+
+| Weights + Engram | 8K prompt tok/s | 8K fresh s | 8K follow-up s | 64K prompt s | 64K fresh s | 64K follow-up s |
+|---|---:|---:|---:|---:|---:|---:|
+| Q6_K + Q8_0 | 1,367 | 17.41 | 5.16 | 53.76 | 56.18 | 5.04 |
+| Q5_K_XL + Q8_0 | 1,389 | 17.41 | 4.70 | 48.93 | 52.47 | 5.23 |
+| Q5_K_XL + Q5_1 | 1,386 | 15.84 | 4.89 | 50.51 | 53.14 | 5.93 |
+
+Fresh requests reported zero prefix reuse. Each follow-up reused
+9,215 tokens at 8K or 66,047 at 64K and processed 65 tokens. The
+follow-ups include the model's own previous output, which can differ
+between runs. The two Q5 tables gave virtually the same median 8K
+prompt throughput. Simply replacing Q6 weights with Q5 at 512/256
+did not recover the original Q5 profile's 2,217 tok/s.
+
+### Quality and time spent generating code
+
+We count a coding answer as correct only if it passes every case.
+The record column counts individual build/artifact pairs. The overall
+score counts each extraction request once. Coding time includes all
+nine requests, even unsuccessful ones, and excludes the test runner.
+Decode rate divides total generated tokens by total server decode time.
+
+| Weights + Engram | Cache | SQL | Route | Records | Overall | Coding s | Code decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q6_K + Q8_0 | 3/3 | 3/3 | 0/3 | 11/12 | 7/11 | 299.56 | 86.33 |
+| Q5_K_XL + Q8_0 | 1/3 | 1/3 | 1/3 | 12/12 | 5/11 | 307.80 | 79.96 |
+| Q5_K_XL + Q5_1 | 2/3 | 3/3 | 0/3 | 10/12 | 6/11 | 285.71 | 83.66 |
+
+Q6 and original Q5 both ran out of tokens on all three route attempts.
+Original Q5 also stopped once with an empty final answer on the cache
+task. Mixed Q5 exhausted the budget twice on the cache and once on the
+route. Two of its SQL queries referenced unavailable columns. Its second
+completed route solution passed 87/121 checks and missed the case where
+source and destination coincide. The retrieval errors on Q6 and original
+Q5 were older successful builds.
+
+Q6 delivered the most correct coding answers at this output limit.
+The mixed model was the only one to solve a route attempt or retrieve
+every record. We found no consistent advantage from increasing Q5's
+Engram precision. Three problems with repeated seeds and two extraction
+prompts are a small sample. The 4,096-token limit rewards concise
+reasoning, and the results cannot establish a general quality ranking.
+
+### Display margin and larger batches
+
+At 144K, minimum free VRAM on the 4070 SUPER was 755 MiB with Q6,
+1,128 MiB with mixed Q5 and 581 MiB with original Q5. The two Q5
+profiles used identical GPU allocations. Desktop activity varied,
+so these minima are observations across sequential tests. We did
+not simulate a three-monitor load.
+
+We also ran the speed tests alone with mixed Q5 at 160K and a
+2,048/512 batch and microbatch. With block 21's routed experts on
+CUDA2, the 3060 Ti failed to allocate a 528 MiB compute buffer.
+Leaving block 21's down projection on CUDA0 and moving block 10's
+down projection from CUDA1 to CUDA2 freed 210 MiB on the 3060 Ti.
+The working override for the 11/11/18 split was
+
+```sh
+--override-tensor '^blk[.]40[.]ffn_(gate|up|gate_up|down).*=CUDA2,^blk[.]10[.]ffn_(up|down)_exps[.]weight=CUDA2,^blk[.]21[.]ffn_(up|gate)_exps[.]weight=CUDA2'
+```
+
+This profile reached 1,770 prompt tok/s at 8K, with 16.19 s fresh
+and 4.77 s cached. At 64K it took 48.20 s to process the prompt,
+53.33 s overall and 7.98 s on the follow-up. Minimum free VRAM was
+1,316 / 502 / 439 MiB. This tests a 160K allocation with inputs up
+to 64K. Quality at that placement and performance near the context
+limit remain untested. We kept Q6 at 144K as the saved default.
 
 ## Maintaining this record
 
